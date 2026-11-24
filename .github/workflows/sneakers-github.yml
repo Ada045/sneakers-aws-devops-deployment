@@ -1,13 +1,9 @@
 name: Deploy Sneakers to AWS
 
+# Manual-only: this workflow deploys to an EC2 instance through
+# AWS Systems Manager (SSM). Run it from the Actions tab while that instance
+# is running. Restore the push trigger to auto-deploy again.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'sneakers-ecommerce-website/**'
-      - '.github/workflows/sneakers-github.yml'
-
   workflow_dispatch:
 
 permissions:
