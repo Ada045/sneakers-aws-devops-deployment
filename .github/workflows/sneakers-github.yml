@@ -14,7 +14,7 @@ on:
     branches: [main]
     paths:
       - "sneakers-ecommerce-website/**"
-      - ".github/workflows/sneaker-github.yml"
+      - ".github/workflows/sneakers-github.yml"
   workflow_dispatch:
 
 permissions:
