@@ -14,7 +14,7 @@ on:
     branches: [main]
     paths:
       - "sneakers-ecommerce-website/**"
-      - ".github/workflows/sneakers-github.yml"
+      - ".github/workflows/deploy-sneakers.yml"
   workflow_dispatch:
 
 permissions:
@@ -31,12 +31,13 @@ env:
   IMAGE_TAG: ${{ github.sha }}
   IMAGE_ARCHIVE: /tmp/sneakers-image.tar
 
-  # How the container runs on the EC2 host: set these to match your server.
-  CONTAINER_NAME: sneakers-app   # same name as the container running today
-  HOST_PORT: "5000"              # port Nginx proxies to on the host
-  CONTAINER_PORT: "5000"           # port the app listens on inside the image
+  # How the container runs on the server. Matches app.conf (Nginx sends
+  # sneakers.apps.devs.surf to 127.0.0.1:5000) and the old docker-compose.yml.
+  CONTAINER_NAME: sneakers-webapp
+  HOST_PORT: "5000"
+  CONTAINER_PORT: "5000"
   HEALTH_PATH: /
-  ENV_FILE: /opt/sneakers/.env   # passed with --env-file only if it exists
+  ENV_FILE: /home/ubuntu/sneakers-app/.env   # MONGO_URI, JWT_SECRET, Stripe keys
 
 jobs:
   build:
@@ -120,8 +121,8 @@ jobs:
       contents: read
       id-token: write
     env:
-      AWS_REGION: ${{ secrets.AWS_REGION }}
-      INSTANCE_ID: ${{ secrets.EC2_INSTANCE_ID }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
     steps:
       - name: Download image
         uses: actions/download-artifact@v4
@@ -135,7 +136,7 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Log in to Amazon ECR
@@ -171,15 +172,15 @@ jobs:
           cat >> remote-deploy.sh <<'EOF'
           set -euo pipefail
 
+          if [ ! -f "$ENV_FILE" ]; then
+            echo "Missing $ENV_FILE on the server. The app exits without MONGO_URI."
+            exit 1
+          fi
+
           run_container() {
             docker rm -f "$NAME" >/dev/null 2>&1 || true
-            if [ -f "$ENV_FILE" ]; then
-              docker run -d --name "$NAME" --restart unless-stopped \
-                -p "$HOST_PORT:$CONTAINER_PORT" --env-file "$ENV_FILE" "$1"
-            else
-              docker run -d --name "$NAME" --restart unless-stopped \
-                -p "$HOST_PORT:$CONTAINER_PORT" "$1"
-            fi
+            docker run -d --name "$NAME" --restart unless-stopped \
+              -p "127.0.0.1:$HOST_PORT:$CONTAINER_PORT" --env-file "$ENV_FILE" "$1"
           }
 
           healthy() {
