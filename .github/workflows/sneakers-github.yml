@@ -1,4 +1,4 @@
-name: Deploy Sneakers
+name: Deploy Sneakers-app
 
 # build ──┬── scan (report only, never blocks)
 #         └── push to ECR ── deploy to EC2 ──┬── healthy: tag it "latest"
