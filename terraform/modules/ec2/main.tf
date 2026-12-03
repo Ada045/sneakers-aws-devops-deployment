@@ -30,7 +30,7 @@ resource "aws_instance" "sneakers-app-server-a" {
   vpc_security_group_ids      = [var.security_group_id]
   iam_instance_profile        = var.instance_profile_name
   associate_public_ip_address = true
-  key_name                    = aws_key_pair.ssh-key.key_name
+  key_name                    = var.key_name
 
   user_data = file("./entry-script.sh")
   

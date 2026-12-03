@@ -1,268 +1,86 @@
 name: Deploy Sneakers-app
 
-# build ──┬── scan (report only, never blocks)
-#         └── push to ECR ── deploy to EC2 ──┬── healthy: tag it "latest"
-#                                            └── failed:  delete it from ECR
-#
-# The scanner runs in its own job with no AWS access, in parallel with the
-# deploy, so findings show up in the run summary without stopping a release.
-# Only builds that deployed healthy stay in ECR, each under its commit SHA,
-# so any of them can be redeployed with the "Rollback Sneakers" workflow.
-
 on:
   push:
     branches: [main]
     paths:
       - "sneakers-ecommerce-website/**"
+      - "deploy.sh"
       - ".github/workflows/sneakers-github.yml"
   workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "To roll back, paste an old image tag from ECR"
 
 permissions:
+  id-token: write
   contents: read
 
-concurrency:
-  group: sneakers-production
-  cancel-in-progress: false
+concurrency: sneakers-production
 
 env:
-  APP_NAME: sneakers
-  APP_DIR: sneakers-ecommerce-website
-  ECR_REPOSITORY: sneakers-app
-  IMAGE_TAG: ${{ github.sha }}
-  IMAGE_ARCHIVE: /tmp/sneakers-image.tar
-
-  # How the container runs on the server. Matches app.conf (Nginx sends
-  # sneakers.apps.devs.surf to 127.0.0.1:5000) and the old docker-compose.yml.
-  CONTAINER_NAME: sneakers-webapp
-  HOST_PORT: "5000"
-  CONTAINER_PORT: "5000"
-  HEALTH_PATH: /
-  ENV_FILE: /home/ubuntu/sneakers-app/.env   # MONGO_URI, JWT_SECRET, Stripe keys
+  IMAGE_TAG: ${{ inputs.image_tag || github.sha }}
+  IMAGE: 926337676555.dkr.ecr.eu-west-2.amazonaws.com/sneakers-app:${{ inputs.image_tag || github.sha }}
 
 jobs:
-  build:
-    name: Build image
+  deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@v4
 
       - name: Build image
-        uses: docker/build-push-action@v6
-        with:
-          context: ${{ env.APP_DIR }}
-          file: ${{ env.APP_DIR }}/Dockerfile
-          tags: ${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
-          outputs: type=docker,dest=${{ env.IMAGE_ARCHIVE }}
-          provenance: false
-          cache-from: type=gha,scope=${{ env.APP_NAME }}
-          cache-to: type=gha,mode=max,scope=${{ env.APP_NAME }}
+        if: ${{ !inputs.image_tag }}
+        run: docker build -t "$IMAGE" sneakers-ecommerce-website
 
-      - name: Upload image for the next jobs
-        uses: actions/upload-artifact@v4
-        with:
-          name: image
-          path: ${{ env.IMAGE_ARCHIVE }}
-          retention-days: 1
-
-  scan:
-    name: Scan image (report only)
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    continue-on-error: true
-    steps:
-      - name: Download image
-        uses: actions/download-artifact@v4
-        with:
-          name: image
-          path: /tmp
-
-      # Pinned to the commit of v0.35.0, the only trivy-action release not
-      # affected by the March 2026 tag hijack. Do not switch to a moving tag.
-      - name: Scan with Trivy
+      - name: Scan image
+        if: ${{ !inputs.image_tag }}
+        continue-on-error: true
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
         with:
-          input: ${{ env.IMAGE_ARCHIVE }}
+          image-ref: ${{ env.IMAGE }}
           severity: CRITICAL,HIGH
           ignore-unfixed: true
-          format: table
-          output: trivy-report.txt
-          exit-code: "0"
 
-      - name: Add report to the run summary
-        if: always()
-        run: |
-          {
-            echo "## Trivy: ${ECR_REPOSITORY}:${IMAGE_TAG}"
-            echo '```'
-            cat trivy-report.txt 2>/dev/null || echo "No report was produced."
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: trivy-report
-          path: trivy-report.txt
-          if-no-files-found: ignore
-
-  deploy:
-    name: Push to ECR and deploy
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      AWS_REGION: ${{ secrets.AWS_REGION }}
-      INSTANCE_ID: ${{ secrets.EC2_INSTANCE_ID }}
-    steps:
-      - name: Download image
-        uses: actions/download-artifact@v4
-        with:
-          name: image
-          path: /tmp
-
-      - name: Load image
-        run: docker load --input "$IMAGE_ARCHIVE"
-
-      - name: Configure AWS credentials
+      - name: Log in to AWS
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          aws-region: eu-west-2
 
-      - name: Log in to Amazon ECR
-        id: ecr
+      - name: Log in to ECR
         uses: aws-actions/amazon-ecr-login@v2
 
-      # Commit tag only for now; "latest" moves only after a healthy deploy.
-      - name: Push image to ECR
-        env:
-          REGISTRY: ${{ steps.ecr.outputs.registry }}
+      # An image that is already in ECR is kept as it is
+      - name: Push image
+        id: push
+        if: ${{ !inputs.image_tag }}
         run: |
-          docker tag "$ECR_REPOSITORY:$IMAGE_TAG" "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-          docker push "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          FOUND=$(aws ecr batch-get-image --repository-name sneakers-app --image-ids imageTag="$IMAGE_TAG" --query 'length(images)' --output text)
+          if [ "$FOUND" = 0 ]; then
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            docker push "$IMAGE"
+          fi
 
-      - name: Deploy to EC2 through SSM
+      - name: Deploy to server
         id: deploy
-        env:
-          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        timeout-minutes: 15
         run: |
-          IMAGE="$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-
-          # Build the script that runs on the server: values first, then logic.
-          printf '%s=%q\n' \
-            REGION "$AWS_REGION" \
-            REGISTRY "$REGISTRY" \
-            IMAGE "$IMAGE" \
-            NAME "$CONTAINER_NAME" \
-            HOST_PORT "$HOST_PORT" \
-            CONTAINER_PORT "$CONTAINER_PORT" \
-            HEALTH_PATH "$HEALTH_PATH" \
-            ENV_FILE "$ENV_FILE" > remote-deploy.sh
-
-          cat >> remote-deploy.sh <<'EOF'
-          set -euo pipefail
-
-          if [ ! -f "$ENV_FILE" ]; then
-            echo "Missing $ENV_FILE on the server. The app exits without MONGO_URI."
-            exit 1
-          fi
-
-          run_container() {
-            docker rm -f "$NAME" >/dev/null 2>&1 || true
-            docker run -d --name "$NAME" --restart unless-stopped \
-              -p "127.0.0.1:$HOST_PORT:$CONTAINER_PORT" --env-file "$ENV_FILE" "$1"
-          }
-
-          healthy() {
-            for _ in $(seq 1 12); do
-              curl -fsS -o /dev/null "http://localhost:${HOST_PORT}${HEALTH_PATH}" && return 0
-              sleep 5
-            done
-            return 1
-          }
-
-          echo "Logging in to ECR"
-          aws ecr get-login-password --region "$REGION" |
-            docker login --username AWS --password-stdin "$REGISTRY"
-
-          echo "Pulling $IMAGE"
-          docker pull "$IMAGE"
-
-          PREVIOUS=$(docker inspect --format '{{.Config.Image}}' "$NAME" 2>/dev/null || true)
-
-          echo "Replacing container $NAME"
-          run_container "$IMAGE"
-
-          if ! healthy; then
-            echo "Health check failed. Last container logs:"
-            docker logs --tail 50 "$NAME" || true
-            if [ -n "$PREVIOUS" ]; then
-              echo "Rolling back to $PREVIOUS"
-              run_container "$PREVIOUS"
-            fi
-            exit 1
-          fi
-
-          echo "Healthy. Removing this app's old images from the server"
-          docker images "${IMAGE%:*}" --format '{{.Repository}}:{{.Tag}}' |
-            grep -vxF "$IMAGE" | xargs -r docker rmi || true
-          docker image prune -f
-          echo "Deployed $IMAGE"
-          EOF
-
-          # Ship the script base64-encoded so no quoting can break it.
-          SCRIPT_B64=$(base64 -w0 remote-deploy.sh)
-          PARAMS=$(jq -n --arg cmd "echo '$SCRIPT_B64' | base64 -d | bash" '{commands: [$cmd]}')
-
-          COMMAND_ID=$(aws ssm send-command \
-            --instance-ids "$INSTANCE_ID" \
-            --document-name AWS-RunShellScript \
-            --comment "Deploy $ECR_REPOSITORY:${IMAGE_TAG:0:7}" \
-            --timeout-seconds 600 \
-            --parameters "$PARAMS" \
+          SERVER=$(aws ec2 describe-instances --filters Name=tag:Name,Values=3app-server-server Name=instance-state-name,Values=running --query 'Reservations[0].Instances[0].InstanceId' --output text)
+          sed -i 's/\r$//' deploy.sh
+          SCRIPT=$(base64 -w0 deploy.sh)
+          COMMAND=$(aws ssm send-command --instance-ids "$SERVER" --document-name AWS-RunShellScript \
+            --parameters "{\"commands\":[\"echo $SCRIPT | base64 -d > /tmp/sneakers.sh && bash /tmp/sneakers.sh $IMAGE\"]}" \
             --query Command.CommandId --output text)
-          echo "SSM command: $COMMAND_ID"
 
           STATUS=Pending
-          for _ in $(seq 1 60); do
+          while [[ "$STATUS" =~ ^(Pending|InProgress|Delayed)$ ]]; do
             sleep 10
-            STATUS=$(aws ssm get-command-invocation \
-              --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
-              --query Status --output text 2>/dev/null || echo Pending)
-            case "$STATUS" in Pending|InProgress|Delayed) ;; *) break ;; esac
+            STATUS=$(aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query Status --output text || echo Pending)
           done
 
-          echo "---------- server output ----------"
-          aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
-            --query StandardOutputContent --output text
-          aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
-            --query StandardErrorContent --output text >&2
-          echo "SSM status: $STATUS"
+          aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query '[StandardOutputContent,StandardErrorContent]' --output text || true
           [ "$STATUS" = Success ]
 
-      - name: Tag as latest
-        env:
-          REGISTRY: ${{ steps.ecr.outputs.registry }}
-        run: |
-          docker tag "$ECR_REPOSITORY:$IMAGE_TAG" "$REGISTRY/$ECR_REPOSITORY:latest"
-          docker push "$REGISTRY/$ECR_REPOSITORY:latest"
-
-      # The server pulls from ECR, so the image has to be there during the
-      # deploy. If the deploy fails, take it back out so ECR only keeps
-      # builds that ran healthy.
       - name: Remove failed image from ECR
-        if: failure() && steps.deploy.outcome == 'failure'
-        run: |
-          aws ecr batch-delete-image --repository-name "$ECR_REPOSITORY" \
-            --image-ids imageTag="$IMAGE_TAG"
-          echo "Removed $ECR_REPOSITORY:$IMAGE_TAG from ECR because the deploy failed."
+        if: always() && steps.push.outputs.new && steps.deploy.outcome != 'success'
+        run: aws ecr batch-delete-image --repository-name sneakers-app --image-ids imageTag="$IMAGE_TAG"
