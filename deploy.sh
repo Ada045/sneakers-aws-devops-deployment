@@ -10,7 +10,13 @@ cd /home/ubuntu/sneakers-app
 
 start() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
-  docker run -d --name "$NAME" --restart unless-stopped -p 127.0.0.1:5000:5000 --env-file .env "$1"
+    docker run -d --name "$NAME" --restart unless-stopped -p 127.0.0.1:5000:5000 --env-file .env \
+    --log-driver awslogs \
+    --log-opt awslogs-region=eu-west-2 \
+    --log-opt awslogs-group=/3app-server/sneakers \
+    --log-opt tag='{{.Name}}' \
+    --log-opt mode=non-blocking \
+    "$1"
 }
 
 healthy() {
